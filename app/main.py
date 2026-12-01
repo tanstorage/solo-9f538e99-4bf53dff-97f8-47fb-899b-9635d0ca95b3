@@ -1,21 +1,26 @@
-"""FastAPI 入口：POST /precheck 做开跑前预检，/docs 里可直接试跑样例。"""
+"""FastAPI 入口：POST /precheck 做开跑前预检，/docs 里可直接试跑样例。
+
+POST /bucket-plan 在同一服务里提供梯度分桶规划。
+"""
 from __future__ import annotations
 
 from fastapi import FastAPI, HTTPException
 
+from .bucket_planner import run_bucket_plan
 from .checker import run_precheck
-from .models import PrecheckRequest, PrecheckResponse
+from .models import BucketPlanRequest, BucketPlanResponse, PrecheckRequest, PrecheckResponse
 
 app = FastAPI(
-    title="多卡训练集合通信预检",
+    title="多卡训练集合通信预检 / 分桶规划",
     description=(
         "开跑前提交各进程组成员、各 rank 按执行顺序排列的阻塞调用清单，"
         "模拟同组按调用次序配对（成员到齐且 op/dtype/numel 一致、broadcast 的 src 一致才完成，"
         "每个 rank 完成当前调用才能继续），找出会卡住的调用："
         "参数不符、成员漏调、跨组互等（给出完整等待环）。"
         "仅覆盖 SUM 的 all_reduce 与 broadcast。"
+        "另提供 POST /bucket-plan：在每卡缓冲上限内求让最后一桶最早完成的梯度切桶方案。"
     ),
-    version="1.0.0",
+    version="1.1.0",
 )
 
 
@@ -28,6 +33,15 @@ def healthz() -> dict:
 def precheck(req: PrecheckRequest) -> dict:
     _validate(req)
     return run_precheck(req)
+
+
+@app.post(
+    "/bucket-plan",
+    response_model=BucketPlanResponse,
+    summary="梯度分桶规划（缓冲上限内最早完成）",
+)
+def bucket_plan(req: BucketPlanRequest) -> dict:
+    return run_bucket_plan(req)
 
 
 def _validate(req: PrecheckRequest) -> None:

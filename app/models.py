@@ -1,6 +1,7 @@
 """请求/响应模型。
 
 预检范围：仅 SUM 语义的 all_reduce 与 broadcast 两种阻塞集合调用。
+分桶规划：给定固定顺序的梯度、各 rank 就绪时刻与缓冲上限，求最早完成顺延切法。
 """
 from __future__ import annotations
 
@@ -240,3 +241,201 @@ class PrecheckResponse(BaseModel):
     completed_calls: list[CompletedCall]
     issues: Issues
     stuck_ranks: list[StuckRank]
+
+
+# ---------------------------------------------------------------- 分桶规划
+
+class GradientSpec(BaseModel):
+    """一个梯度（全组合集顺序中的一项）。"""
+
+    grad_id: str = Field(min_length=1, description="梯度标识，请求内唯一")
+    num_bytes: int = Field(gt=0, description="该梯度每份副本的字节数")
+    ready_at_us: dict[int, float] = Field(
+        description="各 rank 从步首计的就绪时刻（微秒），key 为 rank；必须覆盖全部成员"
+    )
+
+    @model_validator(mode="after")
+    def _check_ready(self) -> "GradientSpec":
+        for r, t in self.ready_at_us.items():
+            if t < 0:
+                raise ValueError(f"grad_id={self.grad_id!r} 的 rank {r} 就绪时刻不能为负")
+        return self
+
+
+class RankBuffer(BaseModel):
+    """单卡的缓冲上限。"""
+
+    rank: int
+    buffer_bytes: int = Field(ge=0, description="该 rank 同时可占用的缓冲上限（字节）")
+
+
+# ---- /docs 中可直接选用的分桶规划样例 ----
+
+BUCKET_PLAN_FEASIBLE = {
+    "group_id": "data_parallel",
+    "ranks": [0, 1, 2, 3],
+    "gradients": [
+        {"grad_id": "fc1.weight", "num_bytes": 1000000,
+         "ready_at_us": {"0": 0, "1": 0, "2": 0, "3": 0}},
+        {"grad_id": "fc1.bias", "num_bytes": 1000000,
+         "ready_at_us": {"0": 10, "1": 12, "2": 9, "3": 11}},
+        {"grad_id": "fc2.weight", "num_bytes": 1000000,
+         "ready_at_us": {"0": 20, "1": 20, "2": 20, "3": 20}},
+        {"grad_id": "fc2.bias", "num_bytes": 1000000,
+         "ready_at_us": {"0": 30, "1": 30, "2": 30, "3": 30}},
+    ],
+    "rank_buffers": [
+        {"rank": 0, "buffer_bytes": 2500000},
+        {"rank": 1, "buffer_bytes": 2500000},
+        {"rank": 2, "buffer_bytes": 2500000},
+        {"rank": 3, "buffer_bytes": 2500000},
+    ],
+    "launch_cost_us": 5,
+    "bandwidth_bytes_per_us": 100000,
+}
+
+BUCKET_PLAN_INFEASIBLE = {
+    "group_id": "data_parallel",
+    "ranks": [0, 1],
+    "gradients": [
+        {"grad_id": "emb.weight", "num_bytes": 4000000,
+         "ready_at_us": {"0": 0, "1": 0}},
+        {"grad_id": "attn.qkv", "num_bytes": 4000000,
+         "ready_at_us": {"0": 0, "1": 1}},
+        {"grad_id": "attn.out", "num_bytes": 4000000,
+         "ready_at_us": {"0": 0, "1": 2}},
+        {"grad_id": "mlp.fc1", "num_bytes": 4000000,
+         "ready_at_us": {"0": 40, "1": 40}},
+    ],
+    "rank_buffers": [
+        {"rank": 0, "buffer_bytes": 10000000},
+        {"rank": 1, "buffer_bytes": 10000000},
+    ],
+    "launch_cost_us": 20,
+    "bandwidth_bytes_per_us": 50000,
+}
+
+
+class BucketPlanRequest(BaseModel):
+    """分桶规划请求：固定顺序的梯度 + 各 rank 就绪时刻/缓冲上限 + 通信参数。"""
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "examples": [
+                {"summary": "可行：4 rank / 4 梯度，容量 2.5MB，最优 3 桶", "value": BUCKET_PLAN_FEASIBLE},
+                {"summary": "无解：rank 0 步首同时就绪 12MB，上限 10MB", "value": BUCKET_PLAN_INFEASIBLE},
+            ]
+        }
+    )
+
+    group_id: str = Field(min_length=1, description="进程组标识")
+    ranks: list[int] = Field(
+        min_length=2, max_length=4, description="组成员 rank（2～4 个）"
+    )
+    gradients: list[GradientSpec] = Field(
+        min_length=1,
+        max_length=16,
+        description="梯度序列（按原序切桶，顺序即列表顺序）",
+    )
+    rank_buffers: list[RankBuffer] = Field(
+        min_length=2, max_length=4, description="各 rank 的缓冲上限"
+    )
+    launch_cost_us: float = Field(
+        ge=0, description="单次 all_reduce 的通信启动耗时（微秒）"
+    )
+    bandwidth_bytes_per_us: float = Field(
+        gt=0, description="有效带宽（字节/微秒）"
+    )
+
+    @model_validator(mode="after")
+    def _check_consistency(self) -> "BucketPlanRequest":
+        if len(set(self.ranks)) != len(self.ranks):
+            raise ValueError("ranks 重复")
+        rank_set = set(self.ranks)
+        ids = [g.grad_id for g in self.gradients]
+        if len(set(ids)) != len(ids):
+            raise ValueError("grad_id 重复")
+        for g in self.gradients:
+            keys = set(g.ready_at_us)
+            if keys != rank_set:
+                missing = sorted(rank_set - keys)
+                extra = sorted(keys - rank_set)
+                raise ValueError(
+                    f"梯度 {g.grad_id!r} 的 ready_at_us 必须覆盖全部成员 rank；"
+                    f"缺少 {missing}，多出 {extra}"
+                )
+        buf_ranks = [b.rank for b in self.rank_buffers]
+        if len(set(buf_ranks)) != len(buf_ranks):
+            raise ValueError("rank_buffers 中 rank 重复")
+        if set(buf_ranks) != rank_set:
+            raise ValueError("rank_buffers 必须覆盖且仅覆盖全部成员 rank")
+        return self
+
+
+# ---------------------------------------------------------------- 分桶规划响应
+
+class BucketInfo(BaseModel):
+    """一个桶：覆盖的连续梯度、起止时刻与耗时。"""
+
+    index: int
+    first_gradient_index: int
+    last_gradient_index: int
+    grad_ids: list[str]
+    num_bytes: int
+    ready_at_us: float = Field(description="桶内全部梯度在全组各 rank 上都就绪的时刻")
+    start_us: float = Field(description="发起 all_reduce 的时刻")
+    end_us: float = Field(description="该桶 all_reduce 完成（缓冲释放）的时刻")
+    duration_us: float = Field(description="启动耗时 + 桶字节数 / 带宽")
+    idle_before_start_us: float = Field(description="全组就绪后到真正发起的空等")
+
+
+class RankPeak(BaseModel):
+    rank: int
+    buffer_bytes: int
+    peak_bytes: int
+    peak_at_us: float
+    headroom_bytes: int
+    holding_at_peak: list[str] = Field(description="峰值时刻仍在占用缓冲的梯度")
+    utilization: Optional[float] = Field(description="峰值 / 上限")
+
+
+class BucketPlan(BaseModel):
+    final_end_us: float = Field(description="最后一桶完成时刻")
+    bucket_count: int
+    bucket_launch_count: int = Field(description="通信启动次数")
+    buckets: list[BucketInfo]
+    rank_peaks: list[RankPeak]
+
+
+class RankBound(BaseModel):
+    rank: int
+    buffer_bytes: int
+    lower_bound_bytes: int = Field(description="任何切法都无法避免的同时在场字节数下界")
+    min_possible_peak_bytes: int = Field(description="穷举全部切法得到的最小可达峰值")
+
+
+class InfeasibleInfo(BaseModel):
+    message: str
+    rank_bounds: list[RankBound]
+    best_effort_plan: Optional[BucketPlan] = Field(
+        description="超限最少的切法，仅供调参参考；可行时为 null"
+    )
+
+
+class PlanSummary(BaseModel):
+    gradient_count: int
+    rank_count: int
+    partitions_evaluated: int
+    feasible_partitions: int
+    optimal_partitions: int = Field(description="达到最早完成时刻的切法数")
+    bucket_count: Optional[int]
+    final_end_us: Optional[float]
+
+
+class BucketPlanResponse(BaseModel):
+    feasible: bool
+    group_id: str
+    ranks: list[int]
+    summary: PlanSummary
+    plan: Optional[BucketPlan]
+    infeasible: Optional[InfeasibleInfo]

@@ -1,0 +1,20 @@
+{
+  "group_id": "data_parallel",
+  "ranks": [0, 1],
+  "gradients": [
+    {"grad_id": "emb.weight", "num_bytes": 4000000,
+     "ready_at_us": {"0": 0, "1": 0}},
+    {"grad_id": "attn.qkv", "num_bytes": 4000000,
+     "ready_at_us": {"0": 0, "1": 1}},
+    {"grad_id": "attn.out", "num_bytes": 4000000,
+     "ready_at_us": {"0": 0, "1": 2}},
+    {"grad_id": "mlp.fc1", "num_bytes": 4000000,
+     "ready_at_us": {"0": 40, "1": 40}}
+  ],
+  "rank_buffers": [
+    {"rank": 0, "buffer_bytes": 10000000},
+    {"rank": 1, "buffer_bytes": 10000000}
+  ],
+  "launch_cost_us": 20,
+  "bandwidth_bytes_per_us": 50000
+}
